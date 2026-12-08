@@ -22,7 +22,10 @@
     pdfBytes: null,
     pdfFileName: 'report.pdf',
     pdfDoc: null,         // PDF.js Document
+    rawNumPages: 0,
     numPages: 0,
+    ignoredTrailingPages: 0,
+    ignoredPageNumbers: [],
     currentPage: 1,
     zoomScale: 1.25,
 
@@ -54,7 +57,7 @@
     // Position coordinates (PDF points from bottom-left)
     sigX: 579.92,         // Aligned with table right boundary (Column 4)
     sigY: 550,            // Top of signature block
-    sigWidth: 215,        // Width of Column 4 (366.84 to 579.92), center ~473pt
+    sigWidth: 236,        // Centered ~462pt under Column 4, keeping date cleanly inside 580pt margin
     sigAutoPlaced: true,  // Automatically snaps beneath table until user drags/adjusts
     sigImageBytes: null,
 
@@ -76,6 +79,7 @@
   let isRendering = false;
   let pendingRender = false;
   let renderDebounceTimer = null;
+  let loadGeneration = 0;
 
   // --- DOM ELEMENTS ---
   const el = {
@@ -202,7 +206,9 @@
     });
     el.fileInput.addEventListener('change', (e) => {
       if (e.target.files.length > 0) {
-        loadPdfFile(e.target.files[0]);
+        const file = e.target.files[0];
+        e.target.value = '';
+        loadPdfFile(file);
       }
     });
 
@@ -327,6 +333,7 @@
       el.splitOptionsCard.style.display = state.splitEnabled ? 'block' : 'none';
       if (state.splitEnabled) {
         state.currentPage = state.numPages + 1;
+        snapSignatureUnderTable();
       } else {
         state.currentPage = state.numPages;
         snapSignatureUnderTable();
@@ -404,7 +411,10 @@
     state.sigAutoPlaced = false;
     const sigH = getSignatureBlockHeight();
     const minSafeSigY = 55 + sigH;
-    const midY = ((state.tableBottom + 55) / 2) + (sigH / 2);
+    const effectiveTableBottom = (state.splitEnabled && state.currentPage === state.numPages + 1)
+      ? (state.tableBottom + (state.tableHeaderBottom - state.splitCutY))
+      : state.tableBottom;
+    const midY = ((effectiveTableBottom + 55) / 2) + (sigH / 2);
     state.sigY = Math.max(minSafeSigY, Math.min(state.pageHeight - 50, midY));
     el.inputSigY.value = Math.round(state.sigY);
     el.valSigY.textContent = `Y = ${Math.round(state.sigY)} pt (Giữa trang)`;
@@ -463,46 +473,85 @@
 
   // --- PROCESS LOADED PDF ---
   async function handlePdfArrayBuffer(arrayBuffer, fileName) {
-    // Keep our own independent copy of the ArrayBuffer so it never gets detached by PDF.js Web Worker
-    const rawBuffer = (arrayBuffer instanceof ArrayBuffer) ? arrayBuffer : arrayBuffer.buffer;
-    state.pdfBytes = rawBuffer.slice(0);
-    state.pdfFileName = fileName;
+    const myGen = ++loadGeneration;
 
-    // Pass a separate clone to PDF.js worker
-    const workerBytes = new Uint8Array(rawBuffer.slice(0));
-    const loadingTask = pdfjsLib.getDocument({ data: workerBytes });
-    state.pdfDoc = await loadingTask.promise;
-    state.numPages = state.pdfDoc.numPages;
+    // Cancel any in-flight preview render or debounce from previous document
+    clearTimeout(renderDebounceTimer);
+    if (currentRenderTask) {
+      try { currentRenderTask.cancel(); } catch (e) {}
+      currentRenderTask = null;
+    }
+    pendingRender = false;
+    isRendering = false;
 
-    // Update UI info
-    el.fileName.textContent = fileName;
-    el.filePages.textContent = `${state.numPages} trang`;
-    el.fileInfo.style.display = 'flex';
-    el.emptyState.style.display = 'none';
-    el.canvasWrapper.style.display = 'inline-block';
+    const prevDoc = state.pdfDoc;
+    state.pdfDoc = null;
+    if (prevDoc) {
+      try { await prevDoc.destroy(); } catch (e) {}
+    }
 
-    // Analyze Last Page
-    await analyzeLastPage();
+    try {
+      // Keep our own independent copy of the ArrayBuffer so it never gets detached by PDF.js Web Worker
+      const rawBuffer = (arrayBuffer instanceof ArrayBuffer) ? arrayBuffer : arrayBuffer.buffer;
+      state.pdfBytes = rawBuffer.slice(0);
+      state.pdfFileName = fileName;
 
-    // Default viewing page: last page of document
-    state.currentPage = state.numPages;
+      // Pass a separate clone to PDF.js worker
+      const workerBytes = new Uint8Array(rawBuffer.slice(0));
+      const loadingTask = pdfjsLib.getDocument({ data: workerBytes });
+      const loadedDoc = await loadingTask.promise;
 
-    updatePageTabs();
-    await renderCurrentPagePreview();
+      if (myGen !== loadGeneration) {
+        try { await loadedDoc.destroy(); } catch (e) {}
+        return;
+      }
+
+      state.pdfDoc = loadedDoc;
+
+      // Reset per-document state cleanly BEFORE analyzing or snapping
+      state.rawNumPages = state.pdfDoc.numPages;
+      state.numPages = state.rawNumPages;
+      state.ignoredTrailingPages = 0;
+      state.ignoredPageNumbers = [];
+      state.splitEnabled = false;
+      state.splitStudentNum = null;
+      state.sigAutoPlaced = true;
+      state.detectedStudents = [];
+      el.toggleSplit.checked = false;
+      el.splitOptionsCard.style.display = 'none';
+
+      // Ignore trailing header-only / blank pages (e.g. accidental empty Page 7)
+      await detectEffectiveLastPage();
+      if (myGen !== loadGeneration) return;
+
+      // Default viewing page: effective last page of document
+      state.currentPage = state.numPages;
+
+      // Update UI info
+      el.fileName.textContent = fileName;
+      el.filePages.textContent = state.ignoredTrailingPages > 0
+        ? `${state.numPages} trang (đã bỏ Trang ${state.ignoredPageNumbers.join(', ')} trống)`
+        : `${state.numPages} trang`;
+      el.fileInfo.style.display = 'flex';
+      el.emptyState.style.display = 'none';
+      el.canvasWrapper.style.display = 'inline-block';
+
+      // Analyze Last Page
+      await analyzeLastPage();
+      if (myGen !== loadGeneration) return;
+
+      updatePageTabs();
+      await renderCurrentPagePreview();
+    } catch (err) {
+      console.error('Load PDF error:', err);
+      showToast('Lỗi khi nạp tệp PDF: ' + err.message, 'error');
+    }
   }
 
-  // --- ACCURATE LAST PAGE ANALYSIS & TABLE BOTTOM DETECTION ---
-  async function analyzeLastPage() {
-    const lastPageNum = state.numPages;
-    const page = await state.pdfDoc.getPage(lastPageNum);
+  // --- EXTRACT PAGE ITEMS & HEADER BOUNDS ---
+  async function extractPageItemsAndHeader(page) {
     const textContent = await page.getTextContent();
     const viewport = page.getViewport({ scale: 1.0 });
-
-    state.pageWidth = viewport.width;
-    state.pageHeight = viewport.height;
-
-    // Update Y slider max
-    el.inputSigY.max = Math.round(state.pageHeight - 50);
 
     const items = textContent.items.map(it => ({
       str: it.str.trim(),
@@ -511,6 +560,76 @@
       w: it.width,
       h: it.height
     })).filter(it => it.str.length > 0);
+
+    const headerItems = items.filter(it =>
+      (it.y > viewport.height - 120 && (it.str === 'No' || it.str === 'No.')) ||
+      it.str.includes('STT') || it.str.includes('Name of Student') ||
+      it.str.includes('Họ và tên') || it.str.includes('Comment') ||
+      it.str.includes('Nhận xét') || it.str.includes('năng lực') ||
+      it.str.includes('phẩm chất') || it.str.includes('ability') ||
+      it.str.includes('behaviour') || it.str.includes('behavior')
+    );
+
+    let headerTop = 813.50;
+    let headerBottom = viewport.height;
+
+    if (headerItems.length > 0) {
+      const maxH = Math.max(...headerItems.map(it => it.y));
+      if (maxH >= 775 && maxH <= 815) {
+        headerTop = 813.50;
+        headerBottom = 771.21;
+      } else {
+        headerTop = maxH + 18;
+        headerBottom = Math.min(...headerItems.map(it => it.y)) - 10.4;
+      }
+    }
+
+    const bodyItems = items.filter(it => it.y >= 55 && it.y < headerBottom);
+    return { viewport, items, headerItems, headerTop, headerBottom, bodyItems };
+  }
+
+  // --- SKIP TRAILING HEADER-ONLY / EMPTY OVERFLOW PAGES ---
+  async function detectEffectiveLastPage() {
+    let effectiveNumPages = state.rawNumPages;
+    let ignoredPages = [];
+
+    for (let p = state.rawNumPages; p >= 2; p--) {
+      const page = await state.pdfDoc.getPage(p);
+      const { bodyItems } = await extractPageItemsAndHeader(page);
+      if (bodyItems.length === 0) {
+        ignoredPages.push(p);
+        effectiveNumPages = p - 1;
+      } else {
+        break;
+      }
+    }
+
+    // Safety guard for scanned image-only PDFs where no page has a text layer
+    if (ignoredPages.length > 0 && effectiveNumPages === 1) {
+      const page1 = await state.pdfDoc.getPage(1);
+      const { bodyItems, headerItems } = await extractPageItemsAndHeader(page1);
+      if (bodyItems.length === 0 && headerItems.length === 0) {
+        effectiveNumPages = state.rawNumPages;
+        ignoredPages = [];
+      }
+    }
+
+    state.numPages = effectiveNumPages;
+    state.ignoredTrailingPages = ignoredPages.length;
+    state.ignoredPageNumbers = ignoredPages.slice().reverse();
+  }
+
+  // --- ACCURATE LAST PAGE ANALYSIS & TABLE BOTTOM DETECTION ---
+  async function analyzeLastPage() {
+    const lastPageNum = state.numPages;
+    const page = await state.pdfDoc.getPage(lastPageNum);
+    const { viewport, items, headerItems, headerTop, headerBottom } = await extractPageItemsAndHeader(page);
+
+    state.pageWidth = viewport.width;
+    state.pageHeight = viewport.height;
+
+    // Update Y slider max
+    el.inputSigY.max = Math.round(state.pageHeight - 50);
 
     // Calculate table width & margins from text items
     const textMinX = items.length > 0 ? Math.min(...items.map(it => it.x)) : 14.28;
@@ -525,23 +644,10 @@
       state.tableRight = Math.min(state.pageWidth - 10, Math.ceil(textMaxX + 7));
     }
 
-    // Find Header bounds
-    const headerItems = items.filter(it =>
-      it.str.includes('STT') || it.str.includes('Name of Student') ||
-      it.str.includes('Họ và tên') || it.str.includes('Comment') ||
-      it.str.includes('Nhận xét') || it.str.includes('năng lực') ||
-      it.str.includes('phẩm chất') || it.str.includes('ability') ||
-      it.str.includes('behaviour')
-    );
+    // Set Header bounds
     if (headerItems.length > 0) {
-      const maxH = Math.max(...headerItems.map(it => it.y));
-      if (maxH >= 775 && maxH <= 815) {
-        state.tableHeaderTop = 813.50;
-        state.tableHeaderBottom = 771.21;
-      } else {
-        state.tableHeaderTop = maxH + 18;
-        state.tableHeaderBottom = Math.min(...headerItems.map(it => it.y)) - 10.4;
-      }
+      state.tableHeaderTop = headerTop;
+      state.tableHeaderBottom = headerBottom;
     } else {
       state.tableHeaderTop = 813.50;
       state.tableHeaderBottom = 771.21;
@@ -566,8 +672,10 @@
       const stt = mergedStt[i];
       const nextStt = mergedStt[i + 1];
 
-      // Find student name on same row
-      const nameItems = items.filter(it => it.x >= 35 && it.x < 185 && Math.abs(it.y - stt.y) < 18);
+      // Find student name on same row (confined to Column 2: X < 153)
+      const nameItems = items
+        .filter(it => it.x >= 35 && it.x < 153 && Math.abs(it.y - stt.y) < 18)
+        .sort((a, b) => (Math.abs(b.y - a.y) > 2 ? b.y - a.y : a.x - b.x));
       const studentName = nameItems.map(p => p.str).join(' ') || `Học sinh số ${stt.str}`;
 
       // All text items belonging to this student (between this STT line and next STT line)
@@ -600,7 +708,7 @@
 
     // DEFAULT SIGNATURE POSITION: Align neatly under Column 4
     state.sigX = state.tableRight;
-    state.sigWidth = 215;
+    state.sigWidth = 236;
     snapSignatureUnderTable();
 
     // USER HAS FULL CONTROL: DO NOT FORCE SPLIT!
@@ -609,23 +717,32 @@
     el.splitOptionsCard.style.display = 'none';
 
     const sigH = getSignatureBlockHeight();
+    const skippedNote = state.ignoredTrailingPages > 0
+      ? `<br><span style="color:#1d4ed8;">🧹 Đã tự động bỏ qua Trang ${state.ignoredPageNumbers.join(', ')} dư thừa (chỉ có tiêu đề bảng trống, không có học sinh) để xử lý từ Trang ${state.numPages}.</span>`
+      : '';
+
     if (state.availableSpace >= sigH + 10) {
       el.spaceBanner.className = 'space-status-banner status-success';
       el.bannerText.innerHTML = `<strong>✅ Trang cuối còn ${Math.round(state.availableSpace)}pt trống!</strong><br>` +
-        `Khối chữ ký được đặt ngay dưới chân bảng (Y = ${Math.round(state.sigY)}). Bạn có thể bấm giữ và kéo để chỉnh vị trí tùy ý.`;
+        `Khối chữ ký được đặt ngay dưới chân bảng (Y = ${Math.round(state.sigY)}). Bạn có thể bấm giữ và kéo để chỉnh vị trí tùy ý.${skippedNote}`;
     } else {
       el.spaceBanner.className = 'space-status-banner status-warning';
       el.bannerText.innerHTML = `<strong>💡 Trang cuối còn ${Math.round(state.availableSpace)}pt trống.</strong><br>` +
-        `Khối chữ ký được giữ an toàn ở cuối trang (Y = ${Math.round(state.sigY)}). Nếu muốn bảng thoáng hơn, bạn có thể bật công tắc <em>"Tách hàng sang trang mới"</em> bên dưới.`;
+        `Khối chữ ký được giữ an toàn ở cuối trang (Y = ${Math.round(state.sigY)}). Nếu muốn bảng thoáng hơn, bạn có thể bật công tắc <em>"Tách hàng sang trang mới"</em> bên dưới.${skippedNote}`;
     }
 
     // Populate split student select
     populateStudentSelect();
-    if (state.detectedStudents.length > 0) {
+    if (state.detectedStudents.length > 1) {
       const defaultSplitIdx = Math.max(1, state.detectedStudents.length - 2);
       state.splitStudentNum = state.detectedStudents[defaultSplitIdx].num;
       el.selectStudentSplit.value = state.splitStudentNum;
       updateCutYFromStudent(state.splitStudentNum);
+    } else {
+      state.splitStudentNum = null;
+      state.splitCutY = Math.max(100, Math.min(750, Math.round((state.tableHeaderBottom + state.tableBottom) / 2)));
+      el.inputCutY.value = Math.round(state.splitCutY);
+      el.valCutY.textContent = `${Math.round(state.splitCutY)} pt`;
     }
   }
 
@@ -643,7 +760,12 @@
       }
     });
 
-    if (state.detectedStudents.length <= 1) {
+    if (state.detectedStudents.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '0';
+      opt.textContent = 'Không phát hiện danh sách học sinh (Dùng thanh trượt đường cắt)';
+      el.selectStudentSplit.appendChild(opt);
+    } else if (state.detectedStudents.length === 1) {
       const opt = document.createElement('option');
       opt.value = '0';
       opt.textContent = 'Trang chỉ có 1 học sinh (Không cần tách)';
